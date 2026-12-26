@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 PROMPT_TAIL_LEN = 5
 
+# Batch reclamation at roughly 36 KiB of stale token IDs on 64-bit CPython.
+_DECODE_ID_COMPACT_THRESHOLD = 1024
+
 DETOKENIZER_MAX_STATES = envs.SGLANG_DETOKENIZER_MAX_STATES.get()
 
 
@@ -142,6 +145,7 @@ class DetokenizeState(msgspec.Struct):
     decoded_text: str = ""
     decoded_text_len: int = 0
     decoded_text_chunks: List[str] = []
+    num_text_blocks: int = 0
 
     @classmethod
     def from_header(
@@ -224,6 +228,8 @@ class DetokenizeState(msgspec.Struct):
                 # Clean text: commit to decoded_text and advance offsets.
                 self.append_decoded_text(new_text)
                 self.surr_offset = self.read_offset
+                if self.surr_offset >= _DECODE_ID_COMPACT_THRESHOLD:
+                    self._compact_history()
                 self.read_offset = len(self.decode_ids)
                 self.sent_offset = self.decoded_text_len
                 return new_text[pending:] if pending else new_text
@@ -245,6 +251,16 @@ class DetokenizeState(msgspec.Struct):
         self.sent_offset = len(output_str)
         return incremental_output
 
+    def _compact_history(self) -> None:
+        self.decode_ids = self.decode_ids[self.surr_offset :]
+        self.surr_offset = 0
+
+        # Final stop trimming needs all the text. Join only new fragments so
+        # previously packed blocks are never recopied during streaming.
+        start = self.num_text_blocks
+        self.decoded_text_chunks[start:] = ["".join(self.decoded_text_chunks[start:])]
+        self.num_text_blocks += 1
+
     def append_decoded_text(self, text: str):
         if text:
             self.decoded_text_chunks.append(text)
@@ -254,6 +270,7 @@ class DetokenizeState(msgspec.Struct):
         if self.decoded_text_chunks:
             self.decoded_text += "".join(self.decoded_text_chunks)
             self.decoded_text_chunks.clear()
+            self.num_text_blocks = 0
         return self.decoded_text
 
 
