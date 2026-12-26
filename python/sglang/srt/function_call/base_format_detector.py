@@ -318,8 +318,10 @@ class BaseFormatDetector(ABC):
                     elif prev_arguments:
                         prev_args_json = json.dumps(prev_arguments, ensure_ascii=False)
                         if cur_args_json != prev_args_json:
-                            prefix = _find_common_prefix(prev_args_json, cur_args_json)
-                            argument_diff = prefix[sent:]
+                            if prev_args_json[:sent] == cur_args_json[:sent]:
+                                argument_diff = _find_common_prefix(
+                                    prev_args_json[sent:], cur_args_json[sent:]
+                                )
 
                     # Update prev_tool_call_arr with current state
                     if self.current_tool_id >= 0:

@@ -179,9 +179,17 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
     payload is un-escaped incrementally to keep ``custom_tool_call_input``
     deltas in step with the value the item finally reports.
     """
-    start = _payload_start(buffer)
+    return decode_custom_tool_input_delta(buffer, None)[0]
+
+
+def decode_custom_tool_input_delta(
+    buffer: str, start: Optional[int]
+) -> Tuple[str, Optional[int]]:
+    """Resume at the first undecoded character, including any partial escape."""
     if start is None:
-        return ""
+        start = _payload_start(buffer)
+        if start is None:
+            return "", None
     out = []
     i, n = start, len(buffer)
     while i < n:
@@ -207,7 +215,7 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
             i = decoded[1]
             continue
         break
-    return "".join(out)
+    return "".join(out), i
 
 
 DEVELOPER_BLOCK_LABEL = "Developer instructions:"

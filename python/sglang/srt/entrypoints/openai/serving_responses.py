@@ -97,7 +97,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     custom_tool_names,
     custom_tool_parameters,
     decode_custom_tool_input,
-    decode_custom_tool_input_prefix,
+    decode_custom_tool_input_delta,
     decode_reasoning_state,
     encode_custom_tool_input,
     encode_reasoning_state,
@@ -3875,6 +3875,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 "custom": is_custom,
                                 "search": is_search,
                                 "payload": "",
+                                "payload_offset": None,
                                 "added": False,
                                 "done": False,
                             }
@@ -3929,17 +3930,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                         if call.parameters:
                             state["arguments"] += call.parameters
                             if state["custom"]:
-                                # The payload is a JSON string value inside the
-                                # shim arguments, so un-escape what has arrived
-                                # so far and stream only the new suffix.
-                                decoded = decode_custom_tool_input_prefix(
-                                    state["arguments"]
+                                delta, state["payload_offset"] = (
+                                    decode_custom_tool_input_delta(
+                                        state["arguments"], state["payload_offset"]
+                                    )
                                 )
-                                if decoded.startswith(state["payload"]) and len(
-                                    decoded
-                                ) > len(state["payload"]):
-                                    delta = decoded[len(state["payload"]) :]
-                                    state["payload"] = decoded
+                                if delta:
+                                    state["payload"] += delta
                                     yield _send_event(
                                         openai_responses_types.ResponseCustomToolCallInputDeltaEvent(
                                             type="response.custom_tool_call_input.delta",
