@@ -416,7 +416,11 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = (
+                r.origin_input_ids + r.output_ids
+                if r.output_ids
+                else r.origin_input_ids
+            )
             self._match_for_ranking(r, prefix_ids)
             if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
