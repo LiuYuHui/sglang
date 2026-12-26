@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from io import StringIO
 from typing import Any, List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -21,16 +22,19 @@ logger = logging.getLogger(__name__)
 
 
 class Qwen3CoderDetector(BaseFormatDetector):
+    tool_call_start_token = "<tool_call>"
+    tool_call_end_token = "</tool_call>"
+    tool_call_prefix = "<function="
+    function_end_token = "</function>"
+    parameter_prefix = "<parameter="
+    parameter_end_token = "</parameter>"
+
+    _PARAMETER_ENDS = (parameter_end_token, parameter_prefix, function_end_token)
+    _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_ENDS)))
+    _PARAMETER_OVERLAP = max(map(len, _PARAMETER_ENDS)) - 1
+
     def __init__(self):
         super().__init__()
-
-        # Sentinel tokens
-        self.tool_call_start_token: str = "<tool_call>"
-        self.tool_call_end_token: str = "</tool_call>"
-        self.tool_call_prefix: str = "<function="
-        self.function_end_token: str = "</function>"
-        self.parameter_prefix: str = "<parameter="
-        self.parameter_end_token: str = "</parameter>"
 
         # Regex for non-streaming fallback
         self.tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
@@ -42,9 +46,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
             re.DOTALL,
         )
 
-        # Streaming State
-        # Base class already initializes _buffer, we just use it directly
-        # No need to check with hasattr - we control the lifecycle through inheritance
+        self._parameter_name: Optional[str] = None
+        self._parameter_value = StringIO()
 
         # Index pointing to the next character to be processed in buffer
         self.parsed_pos: int = 0
@@ -255,6 +258,67 @@ class Qwen3CoderDetector(BaseFormatDetector):
             logger.error(f"Error in detect_and_parse: {e}")
             return StreamingParseResult(normal_text=text)
 
+    def _read_parameter_value(self, text: str) -> Optional[str]:
+        boundary = self._PARAMETER_BOUNDARY.search(text)
+        if boundary is None:
+            # Keep only a possible split tag in _buffer. The base parser copies
+            # that buffer on every chunk to check for progress.
+            split = text.rfind("<", -self._PARAMETER_OVERLAP)
+            if split == -1:
+                split = len(text)
+            self._parameter_value.write(text[:split])
+            self.parsed_pos += split
+            return None
+
+        # A new parameter or </function> implicitly closes the value and must
+        # remain available to the outer parser.
+        self.parsed_pos += (
+            boundary.end()
+            if boundary.group() == self.parameter_end_token
+            else boundary.start()
+        )
+        self._parameter_value.write(text[: boundary.start()])
+        value = self._parameter_value.getvalue()
+        self._parameter_value = StringIO()
+        return value.removeprefix("\n").removesuffix("\n")
+
+    def _append_parameter(
+        self, *, name: str, value: str, tools: List[Tool], calls: List[ToolCallItem]
+    ) -> None:
+        if not self.json_started:
+            calls.append(ToolCallItem(tool_index=self.current_tool_id, parameters="{"))
+            self.json_started = True
+
+        param_config, parameters = self._get_arguments_config(
+            self.current_func_name, tools
+        )
+        converted = self._convert_param_value(
+            param_value=value,
+            param_name=name,
+            param_config=param_config,
+            func_name=self.current_func_name,
+            parameters=parameters,
+        )
+        separator = ", " if self.current_tool_param_count else ""
+        encoded_value = json.dumps(converted, ensure_ascii=False)
+        fragment = f"{separator}{json.dumps(name)}: {encoded_value}"
+        calls.append(ToolCallItem(tool_index=self.current_tool_id, parameters=fragment))
+        self.current_tool_param_count += 1
+
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        # With no pending tag and no new opener, the base parser's drain loop
+        # cannot emit anything for this value.
+        if (
+            self._parameter_name is not None
+            and not self._buffer
+            and "<" not in new_text
+        ):
+            self._parameter_value.write(new_text)
+            return [StreamingParseResult()]
+        return super().parse_streaming_segments(new_text, tools)
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -277,6 +341,16 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # Optimization: If almost empty, wait for more
             if not current_slice:
                 break
+
+            if self._parameter_name is not None:
+                value = self._read_parameter_value(current_slice)
+                if value is None:
+                    break
+                self._append_parameter(
+                    name=self._parameter_name, value=value, tools=tools, calls=calls
+                )
+                self._parameter_name = None
+                continue
 
             # -------------------------------------------------------
             # 1. Priority detection: check if it's the start of Tool Call
@@ -319,88 +393,13 @@ class Qwen3CoderDetector(BaseFormatDetector):
             # -------------------------------------------------------
             if current_slice.startswith(self.parameter_prefix):
                 name_end = current_slice.find(">")
-                if name_end != -1:
-                    value_start_idx = name_end + 1
-                    rest_of_slice = current_slice[value_start_idx:]
-
-                    # A parameter can end in multiple ways:
-                    # 1. [Normal] Encounter </parameter>
-                    # 2. [Abnormal] Encounter next <parameter=
-                    # 3. [Abnormal] Encounter </function>
-                    # So we need to find the smallest one as the parameter end position.
-                    cand_end_param = rest_of_slice.find(self.parameter_end_token)
-                    cand_next_param = rest_of_slice.find(self.parameter_prefix)
-                    cand_end_func = rest_of_slice.find(self.function_end_token)
-
-                    candidates = []
-                    if cand_end_param != -1:
-                        candidates.append(
-                            (cand_end_param, len(self.parameter_end_token))
-                        )
-                    if cand_next_param != -1:
-                        candidates.append((cand_next_param, 0))
-                    if cand_end_func != -1:
-                        candidates.append((cand_end_func, 0))
-
-                    if candidates:
-                        best_cand = min(candidates, key=lambda x: x[0])
-                        end_pos = best_cand[0]
-                        end_token_len = best_cand[1]
-
-                        param_name = current_slice[
-                            len(self.parameter_prefix) : name_end
-                        ]
-                        raw_value = rest_of_slice[:end_pos]
-
-                        # Cleanup value
-                        if raw_value.startswith("\n"):
-                            raw_value = raw_value[1:]
-                        if raw_value.endswith("\n"):
-                            raw_value = raw_value[:-1]
-
-                        # JSON Construction
-                        if not self.json_started:
-                            calls.append(
-                                ToolCallItem(
-                                    tool_index=self.current_tool_id, parameters="{"
-                                )
-                            )
-                            self.json_started = True
-
-                        param_config, parameters = self._get_arguments_config(
-                            self.current_func_name, tools
-                        )
-                        converted_val = self._convert_param_value(
-                            raw_value,
-                            param_name,
-                            param_config,
-                            self.current_func_name,
-                            parameters,
-                        )
-
-                        # Construct JSON fragment: "key": value
-                        # Note: We must be careful with json.dumps to ensure valid JSON streaming
-                        json_key_val = f"{json.dumps(param_name)}: {json.dumps(converted_val, ensure_ascii=False)}"
-
-                        if self.current_tool_param_count > 0:
-                            fragment = f", {json_key_val}"
-                        else:
-                            fragment = json_key_val
-
-                        calls.append(
-                            ToolCallItem(
-                                tool_index=self.current_tool_id, parameters=fragment
-                            )
-                        )
-                        self.current_tool_param_count += 1
-
-                        # Advance cursor
-                        total_len = (name_end + 1) + end_pos + end_token_len
-                        self.parsed_pos += total_len
-                        continue
-
-                # Incomplete parameter tag or value
-                break
+                if name_end == -1:
+                    break
+                self._parameter_name = current_slice[
+                    len(self.parameter_prefix) : name_end
+                ]
+                self.parsed_pos += name_end + 1
+                continue
 
             # -------------------------------------------------------
             # 4. Function End: </function>
