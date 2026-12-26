@@ -338,13 +338,18 @@ impl Preprocessor {
         // The fleet's sampling contract applies to the client's body on both routes.
         let sampling_defaults =
             resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
-        let defaults: Vec<_> = sampling_defaults
-            .iter()
-            .map(|(field, value)| (field.wire_name(), value.to_string()))
-            .collect();
-        let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
+        let with_defaults = if sampling_defaults.is_empty() {
+            None
+        } else {
+            let defaults: Vec<_> = sampling_defaults
+                .iter()
+                .map(|(field, value)| (field.wire_name(), value.to_string()))
+                .collect();
+            append_fields(&body, &defaults)
+        };
+        let lower_body = with_defaults.as_deref().unwrap_or(&body);
         let lowered = self
-            .lower_openai(openai_settings, path, &model, headers, &with_defaults)
+            .lower_openai(openai_settings, path, &model, headers, lower_body)
             .and_then(|(generate, responder)| {
                 let generate =
                     serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
