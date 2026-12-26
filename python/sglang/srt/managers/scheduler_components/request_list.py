@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 from abc import ABC, abstractmethod
+from operator import is_
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -139,6 +140,10 @@ class KeyedReqList(ReqList):
         return req in self._reqs
 
 
+def _identity(item):
+    return item
+
+
 class IndexedReqList(ReqList):
     """The default list: items in an order the owner sets, held in a list, for a
     queue scanned in order and dropped from in batches. An owner that wraps each
@@ -149,7 +154,7 @@ class IndexedReqList(ReqList):
         kind: ListKind,
         *,
         abort: Optional[Callable[[AbortReq], None]] = None,
-        req_of: Callable[[Any], Req] = lambda x: x,
+        req_of: Callable[[Any], Req] = _identity,
         on_leave: Optional[Callable[[List[Req]], None]] = None,
         track_predicate: Optional[Callable[[Req], bool]] = None,
     ) -> None:
@@ -199,9 +204,13 @@ class IndexedReqList(ReqList):
         """Hold the same items in the order given."""
         items = list(items)
         self._compact()
-        if len(items) != len(self._items) or {
-            id(self._req_of(item)) for item in items
-        } != {id(self._req_of(item)) for item in self._items}:
+        # Plain FCFS preserves item identity and order. Compare by identity
+        # because equal wrappers can hold different requests.
+        if len(items) != len(self._items) or (
+            not all(map(is_, items, self._items))
+            and {id(self._req_of(item)) for item in items}
+            != {id(self._req_of(item)) for item in self._items}
+        ):
             raise RuntimeError(f"A reorder of {self.kind.name} changed its requests")
         self._items = items
 
@@ -230,6 +239,8 @@ class IndexedReqList(ReqList):
 
     def __iter__(self) -> Iterator[Req]:
         self._compact()
+        if self._req_of is _identity:
+            return iter(self._items)
         return map(self._req_of, self._items)
 
     def __len__(self) -> int:
