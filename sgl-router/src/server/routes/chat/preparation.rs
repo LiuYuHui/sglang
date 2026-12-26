@@ -1134,6 +1134,79 @@ impl<'de> Deserialize<'de> for RequestKey {
     }
 }
 
+/// A string or ID list as the first array element makes a completions batch.
+enum PromptShape {
+    Other,
+    Text,
+    Array { batch: bool },
+}
+
+impl<'de> Deserialize<'de> for PromptShape {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PromptShape;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a completions prompt")
+            }
+
+            fn visit_unit<E>(self) -> Result<PromptShape, E> {
+                Ok(PromptShape::Other)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<PromptShape, E> {
+                Ok(PromptShape::Other)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<PromptShape, E> {
+                Ok(PromptShape::Other)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<PromptShape, E> {
+                Ok(PromptShape::Other)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<PromptShape, E> {
+                Ok(PromptShape::Other)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<PromptShape, E> {
+                Ok(PromptShape::Text)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<PromptShape, A::Error> {
+                let batch = matches!(
+                    seq.next_element()?,
+                    Some(PromptShape::Text | PromptShape::Array { .. })
+                );
+                // IgnoredAny would also accept out-of-range numbers and invalid UTF-8.
+                while seq.next_element::<PromptShape>()?.is_some() {}
+                Ok(PromptShape::Array { batch })
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<PromptShape, M::Error> {
+                // Keep serde_json's object and raw-value handling for nonstandard inputs.
+                let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(match value {
+                    Value::String(_) => PromptShape::Text,
+                    Value::Array(items) => PromptShape::Array {
+                        batch: items.first().is_some_and(|p| p.is_string() || p.is_array()),
+                    },
+                    _ => PromptShape::Other,
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 struct RoutingFieldsVisitor {
     read_sampling: bool,
 }
@@ -1184,9 +1257,8 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     fields.caller_set_rid = map.next_value::<Option<IgnoredAny>>()?.is_some();
                 }
                 RequestKey::Prompt => {
-                    let prompt = map.next_value::<Value>()?;
                     fields.prompt_batch =
-                        prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
+                        matches!(map.next_value()?, PromptShape::Array { batch: true });
                 }
                 RequestKey::Messages => {
                     fields.media = map.next_value::<MessagesMedia>()?.0;
